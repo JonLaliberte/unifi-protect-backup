@@ -16,6 +16,8 @@ from unifi_protect_backup import notifications
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_DOWNLOAD_DELAY = 7.5
+
 
 def add_logging_level(levelName: str, levelNum: int, methodName: Optional[str] = None) -> None:
     """Comprehensively adds a new logging level to the `logging` module and the currently configured logging class.

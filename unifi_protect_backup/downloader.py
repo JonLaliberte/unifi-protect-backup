@@ -19,6 +19,7 @@ from uiprotect.data.nvr import Event
 from uiprotect.data.types import EventType
 
 from unifi_protect_backup.utils import (
+    DEFAULT_DOWNLOAD_DELAY,
     SubprocessException,
     VideoQueue,
     get_camera_name,
@@ -53,6 +54,7 @@ class VideoDownloader:
         color_logging: bool,
         download_rate_limit: float,
         max_event_length: timedelta,
+        download_delay: float = DEFAULT_DOWNLOAD_DELAY,
     ):
         """Init.
 
@@ -64,6 +66,7 @@ class VideoDownloader:
             color_logging (bool):  Whether or not to add color to logging output
             download_rate_limit (float): Limit how events can be downloaded in one minute",
             max_event_length (timedelta): Maximum length in seconds for an event to be considered valid and downloaded
+            download_delay (float): Seconds to wait after an event ends before downloading it
 
         """
         self._protect: ProtectApiClient = protect
@@ -73,6 +76,7 @@ class VideoDownloader:
         self.current_event = None
         self._failures = ExpiringDict(60 * 60 * 12)  # Time to live = 12h
         self._download_rate_limit = download_rate_limit
+        self._download_delay = download_delay
         self._max_event_length = max_event_length
         self._limiter = AsyncLimiter(self._download_rate_limit) if self._download_rate_limit is not None else None
 
@@ -134,11 +138,11 @@ class VideoDownloader:
                 # There are two issues at play here:
                 #  - Protect will only cut a clip on an keyframe which happen every 5s
                 #  - Protect's pipeline needs a finite amount of time to make a clip available
-                # So we will wait 1.5x the keyframe interval to ensure that there is always ample video
+                # The default delay is 1.5x the keyframe interval to ensure that there is always ample video
                 # stored and Protect can return a full clip (which should be at least the length requested,
                 # but often longer)
                 time_since_event_ended = datetime.utcnow().replace(tzinfo=timezone.utc) - event.end
-                sleep_time = (timedelta(seconds=5 * 1.5) - time_since_event_ended).total_seconds()
+                sleep_time = (timedelta(seconds=self._download_delay) - time_since_event_ended).total_seconds()
                 if sleep_time > 0:
                     self.logger.debug(f"  Sleeping ({sleep_time}s) to ensure clip is ready to download...")
                     await asyncio.sleep(sleep_time)

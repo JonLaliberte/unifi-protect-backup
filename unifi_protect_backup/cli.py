@@ -11,7 +11,7 @@ from uiprotect.data.types import SmartDetectObjectType, SmartDetectAudioType
 
 from unifi_protect_backup import __version__
 from unifi_protect_backup.unifi_protect_backup_core import UnifiProtectBackup
-from unifi_protect_backup.utils import human_readable_to_float
+from unifi_protect_backup.utils import DEFAULT_DOWNLOAD_DELAY, human_readable_to_float
 
 DETECTION_TYPES = ["motion", "ring", "line", "fingerprint", "nfc"]
 DETECTION_TYPES += [t for t in SmartDetectObjectType.values() if t not in SmartDetectAudioType.values()]
@@ -225,6 +225,13 @@ Subsequent missing events will be downloaded (e.g. a missed event)
 """,
 )
 @click.option(
+    "--download-delay",
+    default=DEFAULT_DOWNLOAD_DELAY,
+    show_default=True,
+    envvar="DOWNLOAD_DELAY",
+    help="Seconds to wait after an event ends before downloading it (0 to 86400)",
+)
+@click.option(
     "--download-rate-limit",
     default=None,
     show_default=True,
@@ -263,6 +270,8 @@ a lot of failed downloads with the default downloader.
 )
 def main(**kwargs):
     """Python based tool for backing up Unifi Protect event clips as they occur."""
+    if not 0 <= kwargs["download_delay"] <= 86_400:
+        raise click.BadParameter("must be between 0 and 86400 seconds", param_hint=["--download-delay"])
     try:
         # Validate only one of the camera select arguments was given
         if kwargs.get("cameras") and kwargs.get("ignore_cameras"):

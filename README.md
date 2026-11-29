@@ -206,6 +206,8 @@ Options:
                                   https://github.com/caronc/apprise
   --skip-missing                  If set, events which are 'missing' at the start will be ignored.
                                   Subsequent missing events will be downloaded (e.g. a missed event)  [default: False]
+  --download-delay FLOAT          Seconds to wait after an event ends before downloading it
+                                  (0 to 86400)  [default: 7.5]
   --download-rate-limit FLOAT     Limit how events can be downloaded in one minute. Disabled by
                                   default
   --max-event-length INTEGER      Only download events shorter than this maximum length, in
@@ -239,6 +241,7 @@ always take priority over environment variables):
 - `PURGE_INTERVAL`
 - `APPRISE_NOTIFIERS`
 - `SKIP_MISSING`
+- `DOWNLOAD_DELAY`
 - `DOWNLOAD_RATELIMIT`
 - `MAX_EVENT_LENGTH`
 - `EXPERIMENTAL_DOWNLOADER`
@@ -266,6 +269,8 @@ If you prefer to avoid backing up the entire backlog of events, and would instea
 now on, you can use the `--skip-missing` flag. This does not enable the periodic check for missing event (e.g. one that was missed by a disconnection) but instead marks all missing events at start-up as backed up.
 
 If you use this feature it is advised that your run the tool once with this flag, then stop it once the database has been created and the events are ignored. Keeping this flag set permanently could cause events to be missed if the tool crashes and is restarted etc.
+
+To recover pending downloads after a restart, keep `--skip-missing` off and ensure the events are within `--missing-range` and their footage is still available.
 
 ## Selecting cameras
 

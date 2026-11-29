@@ -22,6 +22,7 @@ from unifi_protect_backup import (
     notifications,
 )
 from unifi_protect_backup.utils import (
+    DEFAULT_DOWNLOAD_DELAY,
     SubprocessException,
     VideoQueue,
     human_readable_size,
@@ -87,6 +88,7 @@ class UnifiProtectBackup:
         port: int = 443,
         use_experimental_downloader: bool = False,
         parallel_uploads: int = 1,
+        download_delay: float = DEFAULT_DOWNLOAD_DELAY,
     ):
         """Will configure logging settings and the Unifi Protect API (but not actually connect).
 
@@ -125,6 +127,7 @@ class UnifiProtectBackup:
             use_experimental_downloader (bool): Use the new experimental downloader (the same method as used by the
                                                 webUI)
             parallel_uploads (int): Max number of parallel uploads to allow
+            download_delay (float): Seconds to wait after an event ends before downloading it
 
         """
         self.color_logging = color_logging
@@ -200,6 +203,7 @@ class UnifiProtectBackup:
         self._purge_interval = purge_interval
         self._skip_missing = skip_missing
         self._download_rate_limit = download_rate_limit
+        self._download_delay = download_delay
         self._max_event_length = timedelta(seconds=max_event_length)
         self._use_experimental_downloader = use_experimental_downloader
         self._parallel_uploads = parallel_uploads
@@ -282,6 +286,7 @@ class UnifiProtectBackup:
                 self.color_logging,
                 self._download_rate_limit,
                 self._max_event_length,
+                download_delay=self._download_delay,
             )
             tasks.append(downloader.start())
 
