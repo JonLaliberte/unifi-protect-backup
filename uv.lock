@@ -1485,7 +1485,7 @@ requires-dist = [
     { name = "async-lru", specifier = ">=2.0.4" },
     { name = "click", specifier = "==8.0.1" },
     { name = "expiring-dict", specifier = ">=1.1.0" },
-    { name = "python-dateutil", specifier = ">=2.8.2" },
+    { name = "python-dateutil", specifier = ">=2.8.2,<3" },
     { name = "uiprotect", specifier = "==10.2.2" },
 ]
 

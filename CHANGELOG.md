@@ -6,6 +6,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.14.3.post1] - 2026-11-29
 ### Fixed
+- Keep python-dateutil below 3 to preserve the retention and missing-event date calculations.
 - Keep Apprise below 2 so its notification API remains compatible at startup.
 - Look up only the current page of event IDs in SQLite during missing-event checks (#257).
 - Queue events when they finish, clear the current event after download failures, handle duplicate ignored events in the experimental downloader, and preserve HTTP errors when export downloads are rejected (#253–#256).

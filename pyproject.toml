@@ -24,7 +24,7 @@ dependencies = [
     "click==8.0.1",
     "aiorun>=2023.7.2",
     "aiosqlite>=0.17.0",
-    "python-dateutil>=2.8.2",
+    "python-dateutil>=2.8.2,<3",
     "apprise>=1.5.0,<2",
     "expiring-dict>=1.1.0",
     "async-lru>=2.0.4",
