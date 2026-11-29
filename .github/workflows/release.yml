@@ -1,4 +1,4 @@
-# Publish package on main branch if it's tagged with 'v*'
+# Publish the container and GitHub release for 'v*' tags
 
 name: Release & Publish Workflow
 
@@ -7,6 +7,10 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
 
 jobs:
   release:
@@ -17,7 +21,8 @@ jobs:
       - name: Get version from tag
         id: tag_name
         run: |
-          echo "current_version=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
+          echo "current_version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
         shell: bash
 
       - name: Checkout code
@@ -29,11 +34,12 @@ jobs:
         with:
           version: ${{ steps.tag_name.outputs.current_version }}
           path: ./CHANGELOG.md
+          version_scheme: pep440
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.10"
+          python-version: "3.11"
 
       - name: Install uv
         run: |
@@ -45,9 +51,6 @@ jobs:
 
       - name: Show build artifacts
         run: ls -lR dist/
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -63,11 +66,11 @@ jobs:
         uses: docker/build-push-action@v5
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
+          platforms: linux/amd64
           push: true
           tags: |
-            ghcr.io/${{ github.repository }}:${{ steps.tag_name.outputs.current_version }}
-            ghcr.io/${{ github.repository }}:latest
+            ${{ steps.tag_name.outputs.image }}:${{ steps.tag_name.outputs.current_version }}
+            ${{ steps.tag_name.outputs.image }}:latest
 
       - name: Create GitHub release
         id: create_release
@@ -79,10 +82,3 @@ jobs:
           files: dist/*
           draft: false
           prerelease: false
-
-      - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          user: __token__
-          password: ${{ secrets.PYPI_API_TOKEN }}
-          skip_existing: true
