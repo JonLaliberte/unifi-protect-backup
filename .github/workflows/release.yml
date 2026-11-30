@@ -1,4 +1,4 @@
-# Publish package on main branch if it's tagged with 'v*'
+# Publish the container and GitHub release for 'v*' tags
 
 name: Release & Publish Workflow
 
@@ -7,21 +7,41 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      promote_digest:
+        description: Digest of a published version to promote to latest
+        type: string
+
+permissions:
+  contents: write
+  packages: write
 
 jobs:
   release:
     name: Create Release
+    if: github.event_name == 'push' || inputs.promote_digest == ''
     runs-on: ubuntu-latest
 
     steps:
-      - name: Get version from tag
-        id: tag_name
-        run: |
-          echo "current_version=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
-        shell: bash
-
       - name: Checkout code
         uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Verify release tag matches package version
+        id: tag_name
+        run: |
+          version=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          if [[ "$GITHUB_REF" != "refs/tags/v$version" ]]; then
+            printf 'Expected release ref refs/tags/v%s, got %s\n' "$version" "$GITHUB_REF" >&2
+            exit 1
+          fi
+          echo "current_version=$version" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+        shell: bash
 
       - name: Get Changelog Entry
         id: changelog_reader
@@ -29,11 +49,7 @@ jobs:
         with:
           version: ${{ steps.tag_name.outputs.current_version }}
           path: ./CHANGELOG.md
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
+          version_scheme: pep440
 
       - name: Install uv
         run: |
@@ -45,9 +61,6 @@ jobs:
 
       - name: Show build artifacts
         run: ls -lR dist/
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -63,11 +76,9 @@ jobs:
         uses: docker/build-push-action@v5
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
+          platforms: linux/amd64
           push: true
-          tags: |
-            ghcr.io/${{ github.repository }}:${{ steps.tag_name.outputs.current_version }}
-            ghcr.io/${{ github.repository }}:latest
+          tags: ${{ steps.tag_name.outputs.image }}:${{ steps.tag_name.outputs.current_version }}
 
       - name: Create GitHub release
         id: create_release
@@ -80,9 +91,49 @@ jobs:
           draft: false
           prerelease: false
 
-      - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+  promote:
+    name: Promote Digest
+    if: github.event_name == 'workflow_dispatch' && inputs.promote_digest != ''
+    permissions:
+      packages: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to container registry
+        uses: docker/login-action@v3
         with:
-          user: __token__
-          password: ${{ secrets.PYPI_API_TOKEN }}
-          skip_existing: true
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Promote a versioned digest to latest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REGISTRY: ghcr.io
+          PROMOTE_DIGEST: ${{ inputs.promote_digest }}
+        run: |
+          if [[ "$GITHUB_REF" != refs/tags/v* || ! "$PROMOTE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Dispatch from a release tag with a lowercase SHA-256 digest." >&2
+            exit 1
+          fi
+          repository=${GITHUB_REPOSITORY,,}
+          image="$REGISTRY/$repository"
+          versions=$(gh api --paginate "users/${repository%/*}/packages/container/${repository#*/}/versions?per_page=100")
+          tags=$(jq -r --arg digest "$PROMOTE_DIGEST" '
+            .[] | select(.name == $digest) | .metadata.container.tags[]? |
+            select(test("^v?[0-9]+\\.[0-9]+\\.[0-9]+([._-][A-Za-z0-9][A-Za-z0-9._-]*)?$"))
+          ' <<< "$versions")
+          while IFS= read -r tag; do
+            [[ -n "$tag" ]] || continue
+            info=$(docker buildx imagetools inspect "$image:$tag") || continue
+            digest=$(awk '/^Digest:/ {print $2; exit}' <<< "$info")
+            if [[ "$digest" == "$PROMOTE_DIGEST" ]]; then
+              docker buildx imagetools create --prefer-index=false --tag "$image:latest" "$image@$digest"
+              exit 0
+            fi
+          done <<< "$tags"
+          echo "No version tag in $image resolves to $PROMOTE_DIGEST." >&2
+          exit 1
