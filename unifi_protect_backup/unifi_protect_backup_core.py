@@ -267,6 +267,7 @@ class UnifiProtectBackup:
 
             # Enable foreign keys in the database
             await self._db.execute("PRAGMA foreign_keys = ON;")
+            await self._db.execute("CREATE INDEX IF NOT EXISTS backups_remote_path ON backups(remote, path)")
 
             # Create downloader task
             #   This will download video files to its buffer

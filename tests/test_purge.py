@@ -220,3 +220,26 @@ async def test_delete_failure_keeps_link_and_purge_continues(db, monkeypatch, fa
     await _purge_once(db, monkeypatch, locks)
     assert await db.execute_fetchall("SELECT id, remote FROM backups") == [("first", "fixture")]
     assert await db.execute_fetchall("SELECT id FROM events") == [("first",)]
+
+
+@pytest.mark.parametrize("same_remote", [True, False])
+async def test_shared_path_and_last_reference_retry(db, monkeypatch, same_remote):
+    """Keep a shared file until its last reference expires and deletes successfully."""
+    locks = BackupLocks()
+    worker = _uploader(db, locks)
+    await worker._update_database(_event("expired"), TARGET)
+    await worker._update_database(_event("surviving", NOW), TARGET if same_remote else Path("other:/shared.mp4"))
+    delete = AsyncMock(return_value=True)
+    monkeypatch.setattr(Purge, "_delete_file", delete)
+
+    await _purge_once(db, monkeypatch, locks)
+    assert await db.execute_fetchall("SELECT id FROM events") == [("surviving",)]
+    assert delete.await_count == int(not same_remote)
+    if same_remote:
+        delete.side_effect = [False, True]
+        await db.execute("UPDATE events SET end = ?", (OLD.timestamp(),))
+        await db.commit()
+        await _purge_once(db, monkeypatch, locks)
+        assert await db.execute_fetchall("SELECT id FROM backups") == [("surviving",)]
+        await _purge_once(db, monkeypatch, locks)
+        assert await db.execute_fetchall("SELECT id FROM events") == []

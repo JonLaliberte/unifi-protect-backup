@@ -113,8 +113,14 @@ class Purge:
                             continue
                         finished = destinations[target] = asyncio.Event()
                         try:
+                            shared = bool(
+                                await self._db.execute_fetchall(
+                                    "SELECT 1 FROM backups WHERE remote = ? AND path = ? AND id IS NOT ? LIMIT 1",
+                                    (remote, path, event_id),
+                                )
+                            )
                             try:
-                                confirmed = await self._delete_file(target)
+                                confirmed = shared or await self._delete_file(target)
                             except Exception:
                                 logger.warning("Could not verify deletion of %s", target, exc_info=True)
                                 continue
@@ -126,7 +132,7 @@ class Purge:
                                     "DELETE FROM backups WHERE id = ? AND remote = ?", (event_id, remote)
                                 )
                                 await self._db.commit()
-                            deleted_a_file = True
+                            deleted_a_file |= not shared
                         finally:
                             del destinations[target]
                             finished.set()
