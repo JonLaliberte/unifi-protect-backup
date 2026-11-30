@@ -1,5 +1,6 @@
 # noqa: D100
 
+import asyncio
 import logging
 import time
 from datetime import datetime
@@ -7,7 +8,7 @@ from datetime import datetime
 import aiosqlite
 from dateutil.relativedelta import relativedelta
 
-from unifi_protect_backup.utils import run_command, wait_until
+from unifi_protect_backup.utils import BackupLocks, run_command, wait_until
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +37,7 @@ class Purge:
         rclone_destination: str,
         interval: relativedelta | None,
         rclone_purge_args: str = "",
+        locks: BackupLocks | None = None,
     ):
         """Init.
 
@@ -45,6 +47,7 @@ class Purge:
             rclone_destination (str): What rclone destination the clips are stored in
             interval (relativedelta): How often to purge old clips
             rclone_purge_args (str): Optional extra arguments to pass to `rclone delete` directly.
+            locks (BackupLocks): Coordination shared with the uploaders.
 
         """
         self._db: aiosqlite.Connection = db
@@ -52,6 +55,7 @@ class Purge:
         self.rclone_destination: str = rclone_destination
         self.interval: relativedelta = interval if interval is not None else relativedelta(days=1)
         self.rclone_purge_args: str = rclone_purge_args
+        self._locks = locks if locks is not None else BackupLocks()
 
     async def start(self):
         """Run main loop."""
@@ -61,23 +65,33 @@ class Purge:
 
                 # For every event older than the retention time
                 retention_oldest_time = time.mktime((datetime.now() - self.retention).timetuple())
-                async with self._db.execute(
-                    f"SELECT * FROM events WHERE end < {retention_oldest_time}"
-                ) as event_cursor:
-                    async for event_id, event_type, camera_id, event_start, event_end in event_cursor:  # noqa: B007
-                        logger.info(f"Purging event: {event_id}.")
-
-                        # For every backup for this event
-                        async with self._db.execute(f"SELECT * FROM backups WHERE id = '{event_id}'") as backup_cursor:
-                            async for _, remote, file_path in backup_cursor:
-                                await delete_file(f"{remote}:{file_path}", self.rclone_purge_args)
-                                logger.debug(f" Deleted: {remote}:{file_path}")
-                                deleted_a_file = True
-
-                        # delete event from database
-                        # entries in the `backups` table are automatically deleted by sqlite triggers
-                        await self._db.execute(f"DELETE FROM events WHERE id = '{event_id}'")
-                        await self._db.commit()
+                destinations = self._locks.destinations
+                uploading = set(destinations)
+                async with self._locks.write:
+                    expired = await self._db.execute_fetchall(
+                        "SELECT id FROM events WHERE end < ?", (retention_oldest_time,)
+                    )
+                for (event_id,) in expired:
+                    logger.info(f"Purging event: {event_id}.")
+                    backups = await self._db.execute_fetchall(
+                        "SELECT remote, path FROM backups WHERE id = ?", (event_id,)
+                    )
+                    for remote, path in backups:
+                        target = f"{remote}:{path}"
+                        if target in uploading or target in destinations:
+                            break
+                        finished = destinations[target] = asyncio.Event()
+                        try:
+                            await delete_file(target, self.rclone_purge_args)
+                            logger.debug(f" Deleted: {target}")
+                            deleted_a_file = True
+                        finally:
+                            del destinations[target]
+                            finished.set()
+                    else:
+                        async with self._locks.write:
+                            await self._db.execute("DELETE FROM events WHERE id = ?", (event_id,))
+                            await self._db.commit()
 
                 if deleted_a_file:
                     await tidy_empty_dirs(self.rclone_destination)

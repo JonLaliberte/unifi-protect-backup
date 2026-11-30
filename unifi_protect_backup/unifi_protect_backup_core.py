@@ -22,6 +22,7 @@ from unifi_protect_backup import (
     notifications,
 )
 from unifi_protect_backup.utils import (
+    BackupLocks,
     SubprocessException,
     VideoQueue,
     human_readable_size,
@@ -287,6 +288,7 @@ class UnifiProtectBackup:
 
             # Create upload tasks
             #   This will upload the videos in the downloader's buffer to the rclone remotes and log it in the database
+            locks = BackupLocks()
             uploaders = []
             for _ in range(self._parallel_uploads):
                 uploader = VideoUploader(
@@ -297,6 +299,7 @@ class UnifiProtectBackup:
                     self.file_structure_format,
                     self._db,
                     self.color_logging,
+                    locks,
                 )
                 uploaders.append(uploader)
                 tasks.append(uploader.start())
@@ -317,6 +320,7 @@ class UnifiProtectBackup:
                 self.rclone_destination,
                 self._purge_interval,
                 self.rclone_purge_args,
+                locks,
             )
             tasks.append(purge.start())
 

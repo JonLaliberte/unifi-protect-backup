@@ -1,5 +1,6 @@
 # noqa: D100
 
+import asyncio
 import logging
 import pathlib
 import re
@@ -12,6 +13,7 @@ from uiprotect import ProtectApiClient
 from uiprotect.data.nvr import Event
 
 from unifi_protect_backup.utils import (
+    BackupLocks,
     SubprocessException,
     VideoQueue,
     get_camera_name,
@@ -36,6 +38,7 @@ class VideoUploader:
         file_structure_format: str,
         db: aiosqlite.Connection,
         color_logging: bool,
+        locks: BackupLocks | None = None,
     ):
         """Init.
 
@@ -47,6 +50,7 @@ class VideoUploader:
             file_structure_format (str): format string for how to structure the uploaded files
             db (aiosqlite.Connection): Async SQlite database connection
             color_logging (bool):  Whether or not to add color to logging output
+            locks (BackupLocks): Coordination shared with purge and other uploaders.
 
         """
         self._protect: ProtectApiClient = protect
@@ -55,6 +59,7 @@ class VideoUploader:
         self._rclone_args: str = rclone_args
         self._file_structure_format: str = file_structure_format
         self._db: aiosqlite.Connection = db
+        self._locks = locks if locks is not None else BackupLocks()
         self.current_event = None
 
         self.base_logger = logging.getLogger(__name__)
@@ -84,6 +89,10 @@ class VideoUploader:
                 destination = await self._generate_file_path(event)
                 self.logger.debug(f" Destination: {destination}")
 
+                target = str(destination)
+                while pending := self._locks.destinations.get(target):
+                    await pending.wait()
+                finished = self._locks.destinations[target] = asyncio.Event()
                 try:
                     await self._upload_video(video, destination, self._rclone_args)
                     await self._update_database(event, destination)
@@ -92,6 +101,9 @@ class VideoUploader:
                     self.logger.debug(f" Event {event.id} already exists in database, skipping")
                 except SubprocessException:
                     self.logger.error(f" Failed to upload file: '{destination}'")
+                finally:
+                    del self._locks.destinations[target]
+                    finished.set()
 
                 self.current_event = None
 
@@ -121,20 +133,14 @@ class VideoUploader:
         """Add the backed up event to the database along with where it was backed up to."""
         assert isinstance(event.start, datetime)
         assert isinstance(event.end, datetime)
-        await self._db.execute(
-            "INSERT INTO events VALUES "
-            f"('{event.id}', '{event.type.value}', '{event.camera_id}',"
-            f"'{event.start.timestamp()}', '{event.end.timestamp()}')"
-        )
-
-        remote, file_path = str(destination).split(":")
-        await self._db.execute(
-            f"""INSERT INTO backups VALUES
-                ('{event.id}', '{remote}', '{file_path}')
-            """
-        )
-
-        await self._db.commit()
+        remote, file_path = str(destination).split(":", 1)
+        async with self._locks.write:
+            await self._db.execute(
+                "INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+                (event.id, event.type.value, event.camera_id, event.start.timestamp(), event.end.timestamp()),
+            )
+            await self._db.execute("INSERT INTO backups VALUES (?, ?, ?)", (event.id, remote, file_path))
+            await self._db.commit()
 
     async def _generate_file_path(self, event: Event) -> pathlib.Path:
         """Generate the rclone destination path for the provided event.

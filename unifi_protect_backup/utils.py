@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import re
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional, Set
 
@@ -15,6 +16,14 @@ from uiprotect.data.types import EventType, SmartDetectObjectType, SmartDetectAu
 from unifi_protect_backup import notifications
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class BackupLocks:
+    """Share SQLite write order and active upload or delete destinations."""
+
+    write: asyncio.Lock = field(default_factory=asyncio.Lock)
+    destinations: dict[str, asyncio.Event] = field(default_factory=dict)
 
 
 def add_logging_level(levelName: str, levelNum: int, methodName: Optional[str] = None) -> None:
