@@ -1,7 +1,10 @@
 """Purge regression tests."""
 
 import asyncio
+import json
+import shlex
 from datetime import datetime, timedelta, timezone
+from os import name as os_name
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -57,23 +60,34 @@ async def _upload_one(worker, monkeypatch, clip, target, upload=None, ready=None
         await worker.start()
 
 
-async def test_save_during_purge(db, monkeypatch):
-    """A clip saved during deletion waits until the next pass."""
+@pytest.mark.parametrize("busy", [False, True], ids=["not-in-snapshot", "path-in-use"])
+async def test_save_during_purge(db, monkeypatch, busy):
+    """Defer a new expired clip or a destination currently being uploaded."""
     locks = BackupLocks()
     worker = _uploader(db, locks)
-    await worker._update_database(_event("anchor"), TARGET)
-    padding = [(f"padding{i}", OLD.timestamp()) for i in range(64)]
-    await db.executemany("INSERT INTO events(id, end) VALUES (?, ?)", padding)
+    anchor = Path("fixture:/anchor.mp4")
+    await worker._update_database(_event("anchor"), anchor)
+    await worker._update_database(_event("expired"), TARGET)
+    await db.executemany("INSERT INTO events(id, end) VALUES (?, ?)", [(f"pad{i}", OLD.timestamp()) for i in range(64)])
     await db.commit()
+    ready, release = asyncio.Event(), asyncio.Event()
+    upload = (lambda *_: release.wait()) if busy else None
+    async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
 
-    async def delete(target, _):
-        if target == str(TARGET):
-            await asyncio.wait_for(_upload_one(worker, monkeypatch, _event("new"), Path("fixture:/new.mp4")), 3)
+        async def delete(_, target):
+            if target == str(anchor):
+                clip = _event("new", NOW if busy else OLD)
+                path = TARGET if busy else Path("fixture:/new.mp4")
+                job = tasks.create_task(_upload_one(worker, monkeypatch, clip, path, upload, ready))
+                await (ready.wait() if busy else job)
+            return True
 
-    monkeypatch.setattr("unifi_protect_backup.purge.delete_file", delete)
-    await _purge_once(db, monkeypatch, locks)
-    assert await db.execute_fetchall("SELECT id FROM events") == [("new",)]
-    assert await db.execute_fetchall("SELECT id FROM backups") == [("new",)]
+        monkeypatch.setattr(Purge, "_delete_file", delete)
+        await _purge_once(db, monkeypatch, locks)
+        release.set()
+    expected = [("expired",), ("new",)] if busy else [("new",)]
+    assert await db.execute_fetchall("SELECT id FROM events ORDER BY id") == expected
+    assert await db.execute_fetchall("SELECT id FROM backups ORDER BY id") == expected
 
 
 async def test_failed_upload_releases_path(db, monkeypatch):
@@ -95,7 +109,7 @@ async def test_partly_recorded_upload_survives(db, monkeypatch):
 
     locks = BackupLocks(write=WriteLock())
     delete = AsyncMock()
-    monkeypatch.setattr("unifi_protect_backup.purge.delete_file", delete)
+    monkeypatch.setattr(Purge, "_delete_file", delete)
     execute = db.execute
 
     async def delay_backup(sql, *args):
@@ -124,16 +138,17 @@ async def test_upload_waits_only_for_delete_of_same_path(db, monkeypatch):
     deleting, finish, uploading, commit = (asyncio.Event() for _ in range(4))
     uploads = []
 
-    async def delete(target, _):
+    async def delete(_, target):
         deleting.set()
         await finish.wait()
+        return True
 
     async def upload(_data, destination, _args):
         uploads.append(destination)
         uploading.set()
         await commit.wait()
 
-    monkeypatch.setattr("unifi_protect_backup.purge.delete_file", delete)
+    monkeypatch.setattr(Purge, "_delete_file", delete)
     async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
         tasks.create_task(_purge_once(db, monkeypatch, locks))
         await deleting.wait()
@@ -150,24 +165,58 @@ async def test_upload_waits_only_for_delete_of_same_path(db, monkeypatch):
     assert await db.execute_fetchall("SELECT id FROM backups ORDER BY id") == [("new",), ("next",), ("other",)]
 
 
-async def test_purge_skips_path_with_upload_in_flight(db, monkeypatch):
-    """Skip an upload which starts after the purge snapshot."""
+@pytest.mark.parametrize(
+    "before,code,after,gone,remote,options",
+    [
+        (["clip.mp4"], 0, 3, True, "fixture" if os_name == "nt" else "fixture:/budget%5", ""),
+        (["clip.mp4"], 0, ["clip.mp4"], False, "fixture", "--dry-run"),
+        (["sibling\nclip.mp4/"], None, None, True, "fixture", ""),
+        ([], None, None, False, "fixture", ""),
+        (3, None, None, False, "fixture", ""),
+        (["clip.mp4/", "clip.mp4"], None, None, False, "fixture", "--max-depth 1"),
+        (["clip.mp4", "clip.mp4/"], None, None, False, "fixture", ""),
+        (["folder"], None, None, False, "fixture", ""),
+        (["clip.mp4"], 0, ["folder"], False, "fixture", ""),
+        (["clip.mp4"], 1, None, False, "fixture", ""),
+        (["clip.mp4"], 0, 4, False, "fixture", ""),
+        (["clip.mp4"], 0, [], True, "other", "--config fixture.conf --stats 0"),
+        (["sibling"], None, None, False, "other", ""),
+        (["sibling"], None, None, False, "fixture", "--exclude '*.mp4'"),
+        (None, None, None, False, "fixture:/Budget%5%" if os_name == "nt" else "fixture:/Budget$5", ""),
+        (None, None, None, False, "fixture:/Budget!" if os_name == "nt" else r"fixture:/Budget\$5", ""),
+    ],
+)
+async def test_parent_verifies_absence(db, monkeypatch, before, code, after, gone, remote, options):
+    """Verify both listings and deletion use the same configured destination."""
+    parent = Path(remote if ":" in remote else f"{remote}:/folder")
+    listing = ["lsjson", "--no-modtime", "--no-mimetype", str(parent)]
+
+    def response(entries):
+        if isinstance(entries, int):
+            return entries, "", ""
+        return 0, json.dumps([{"Name": n.rstrip("/"), "IsDir": n.endswith("/")} for n in entries]), ""
+
+    delete = ["delete", "-vv", str(parent / "clip.mp4")]
+    steps = ((listing, before), (delete, code), (listing, after))
+    calls = [(command, response(result)) for command, result in steps if result is not None]
+    run = AsyncMock(side_effect=[result for _, result in calls])
+    monkeypatch.setattr("unifi_protect_backup.purge.run_command", run)
+    purge = Purge(db, relativedelta(days=1), "fixture:/", None, options)
+    assert await purge._delete_file(str(parent / "clip.mp4")) is gone
+    assert [shlex.split(call.args[0])[1:] for call in run.await_args_list] == [
+        command + shlex.split(options) for command, _ in calls
+    ]
+
+
+@pytest.mark.parametrize("failure", [False, OSError("fixture delete failure")])
+async def test_delete_failure_keeps_link_and_purge_continues(db, monkeypatch, failure):
+    """Keep a failed link while processing another backup and the next event."""
     locks = BackupLocks()
     worker = _uploader(db, locks)
-    await worker._update_database(_event("anchor"), Path("fixture:/anchor.mp4"))
-    await worker._update_database(_event("expired"), TARGET)
-    ready, release = asyncio.Event(), asyncio.Event()
-    async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
-
-        async def delete(target, _):
-            if target != str(TARGET):
-                job = _upload_one(worker, monkeypatch, _event("live", NOW), TARGET, lambda *_: release.wait(), ready)
-                tasks.create_task(job)
-                await ready.wait()
-
-        remove = AsyncMock(side_effect=delete)
-        monkeypatch.setattr("unifi_protect_backup.purge.delete_file", remove)
-        await _purge_once(db, monkeypatch, locks)
-        release.set()
-    remove.assert_awaited_once()
-    assert await db.execute_fetchall("SELECT id FROM backups ORDER BY id") == [("expired",), ("live",)]
+    await worker._update_database(_event("first"), TARGET)
+    await db.execute("INSERT INTO backups VALUES (?, ?, ?)", ("first", "other", "sibling.mp4"))
+    await worker._update_database(_event("second"), Path("fixture:/second.mp4"))
+    monkeypatch.setattr(Purge, "_delete_file", AsyncMock(side_effect=[failure, True, True]))
+    await _purge_once(db, monkeypatch, locks)
+    assert await db.execute_fetchall("SELECT id, remote FROM backups") == [("first", "fixture")]
+    assert await db.execute_fetchall("SELECT id FROM events") == [("first",)]

@@ -1,9 +1,12 @@
 # noqa: D100
 
 import asyncio
+import json
 import logging
+import os
 import time
 from datetime import datetime
+from os.path import split
 
 import aiosqlite
 from dateutil.relativedelta import relativedelta
@@ -11,13 +14,6 @@ from dateutil.relativedelta import relativedelta
 from unifi_protect_backup.utils import BackupLocks, run_command, wait_until
 
 logger = logging.getLogger(__name__)
-
-
-async def delete_file(file_path, rclone_purge_args):
-    """Delete `file_path` via rclone."""
-    returncode, stdout, stderr = await run_command(f'rclone delete -vv "{file_path}" {rclone_purge_args}')
-    if returncode != 0:
-        logger.error(f" Failed to delete file: '{file_path}'")
 
 
 async def tidy_empty_dirs(base_dir_path):
@@ -57,6 +53,41 @@ class Purge:
         self.rclone_purge_args: str = rclone_purge_args
         self._locks = locks if locks is not None else BackupLocks()
 
+    async def _delete_file(self, target: str) -> bool:
+        # The uploader uses double quotes, so the shell may have changed these paths.
+        if any(char in target for char in ('"%!' if os.name == "nt" else '"$`\\')):
+            return False
+        remote, _, path = target.partition(":")
+        parent, name = split(path)
+
+        async def command(operation, path):
+            if os.name == "nt" and path.endswith("\\"):
+                path += "\\"
+            return await run_command(f'rclone {operation} "{path}" {self.rclone_purge_args}')
+
+        async def listing():
+            status, output, _ = await command("lsjson --no-modtime --no-mimetype", f"{remote}:{parent}")
+            entries = json.loads(output) if status == 0 else []
+            names = dict.fromkeys((entry["Name"] for entry in entries), False)
+            names.update((entry["Name"], True) for entry in entries if entry["IsDir"])
+            # rclone can list the requested parent as a file instead of listing its contents.
+            if len(names) == 1 and names.get(split(parent)[1]) is False:
+                return 1, {}
+            return status, names
+
+        _, before = await listing()
+        if before.get(name):
+            return False
+        if name not in before:
+            # Purge args can hide a file from a successful listing.
+            return remote == self.rclone_destination.partition(":")[0] and bool(before) and not self.rclone_purge_args
+
+        code, _, _ = await command("delete -vv", target)
+        if code:
+            return False
+        status, after = await listing()
+        return (status == 0 and name not in after) or status == 3
+
     async def start(self):
         """Run main loop."""
         while True:
@@ -79,19 +110,32 @@ class Purge:
                     for remote, path in backups:
                         target = f"{remote}:{path}"
                         if target in uploading or target in destinations:
-                            break
+                            continue
                         finished = destinations[target] = asyncio.Event()
                         try:
-                            await delete_file(target, self.rclone_purge_args)
-                            logger.debug(f" Deleted: {target}")
+                            try:
+                                confirmed = await self._delete_file(target)
+                            except Exception:
+                                logger.warning("Could not verify deletion of %s", target, exc_info=True)
+                                continue
+                            if not confirmed:
+                                logger.warning("Keeping backup record for %s", target)
+                                continue
+                            async with self._locks.write:
+                                await self._db.execute(
+                                    "DELETE FROM backups WHERE id = ? AND remote = ?", (event_id, remote)
+                                )
+                                await self._db.commit()
                             deleted_a_file = True
                         finally:
                             del destinations[target]
                             finished.set()
-                    else:
-                        async with self._locks.write:
-                            await self._db.execute("DELETE FROM events WHERE id = ?", (event_id,))
-                            await self._db.commit()
+                    async with self._locks.write:
+                        await self._db.execute(
+                            "DELETE FROM events WHERE id = ? AND NOT EXISTS(SELECT 1 FROM backups WHERE id = ?)",
+                            (event_id, event_id),
+                        )
+                        await self._db.commit()
 
                 if deleted_a_file:
                     await tidy_empty_dirs(self.rclone_destination)
