@@ -109,10 +109,10 @@ class VideoDownloader:
                 self.current_event = event
                 self.logger = logging.LoggerAdapter(self.base_logger, {"event": f" [{event.id}]"})
 
-                # Fix timezones since uiprotect sets all timestamps to UTC. Instead localize them to
-                # the timezone of the unifi protect NVR.
-                event.start = event.start.replace(tzinfo=pytz.utc).astimezone(self._protect.bootstrap.nvr.timezone)
-                event.end = event.end.replace(tzinfo=pytz.utc).astimezone(self._protect.bootstrap.nvr.timezone)
+                # Use NVR-local timestamps, assuming UTC only when an event timestamp is naive.
+                nvr_timezone = self._protect.bootstrap.nvr.timezone
+                event.start = event.start.replace(tzinfo=event.start.tzinfo or pytz.utc).astimezone(nvr_timezone)
+                event.end = event.end.replace(tzinfo=event.end.tzinfo or pytz.utc).astimezone(nvr_timezone)
 
                 self.logger.info(f"Downloading event: {event.id}")
                 self.logger.debug(f"Remaining Download Queue: {self.download_queue.qsize()}")

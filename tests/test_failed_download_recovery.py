@@ -6,6 +6,7 @@ are exercised together. Both downloader classes are covered; they share the same
 
 import asyncio
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -292,3 +293,53 @@ async def test_checker_skips_waiting_and_queued_events(monkeypatch, downloader_m
     assert observations == [(35, waiting, [unqueued.id])]
     assert downloader.current_event is None
     assert downloader.download_queue.get_nowait() is queued
+
+
+@pytest.fixture(params=[False, True], ids=["aware-utc", "naive-utc"])
+def naive_utc(request, monkeypatch):
+    """Exercise naive timestamps with the host clock set outside UTC."""
+    if not request.param:
+        yield False
+        return
+    if not hasattr(time, "tzset"):
+        pytest.skip("Changing the host timezone requires time.tzset")
+    try:
+        with monkeypatch.context() as host_env:
+            host_env.setenv("TZ", "EST5")
+            time.tzset()
+            yield True
+    finally:
+        time.tzset()
+
+
+async def test_repeated_event_keeps_nvr_local_timestamps(monkeypatch, downloader_module, event_db, naive_utc):
+    """Requeue the same object and preserve both the export instant and filename time."""
+    nvr_timezone = pytz.timezone("Australia/Brisbane")
+    end = NOW - timedelta(seconds=8)
+    event = make_event(FAILED_ID, end.replace(tzinfo=None) if naive_utc else end)
+    protect = _Protect([])
+    protect.bootstrap.nvr.timezone = nvr_timezone
+    downloader = make_waiting_downloader(downloader_module, protect, event_db, None)
+    downloader._has_ffprobe = False
+    for _ in range(2):
+        downloader.download_queue.put_nowait(event)
+    sleeps = []
+    timestamps = []
+
+    async def record_sleep(seconds):
+        sleeps.append(seconds)
+
+    async def record_download(event):
+        timestamps.append((event.start.isoformat(), event.end.isoformat()))
+        if len(timestamps) == 2:
+            raise asyncio.CancelledError
+        return b"clip"
+
+    monkeypatch.setattr(downloader_module, "asyncio", SimpleNamespace(sleep=record_sleep))
+    monkeypatch.setattr(downloader, "_download", record_download)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(downloader.start(), timeout=5)
+
+    expected = tuple(t.astimezone(nvr_timezone).isoformat() for t in (end - timedelta(seconds=10), end))
+    assert timestamps == [expected, expected]
+    assert sleeps == []
